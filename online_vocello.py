@@ -3,8 +3,9 @@
 
 サーバ用・クライアント用の区別なく、同じプログラムを両方で起動します。
 最初の画面で「サーバになる」か「クライアントになる」を1クリックで選びます。
-  - サーバ: 黒(先手)。ポート9801で待ち受け
+  - サーバ: 黒(先手)。続けて盤面のマス数 n (6〜64) を入力し、ポート9801で待ち受け
   - クライアント: 白(後手)。入力欄のホストに接続 (既定 127.0.0.1)
+盤面サイズはサーバが決め、接続時にクライアントへ通知されます。
 
 使い方:  python3 online_vocello.py [接続先ホスト]
 """
@@ -17,12 +18,15 @@ import threading
 import pygame
 
 PORT = 9801
-N = 8
-CELL = 70
+N_MIN, N_MAX = 6, 64
+N = 8          # 盤面のマス数 (set_size で変更)
+CELL = 70      # 1マスのピクセル数 (set_size で変更)
+BX = BY = 0    # 盤面左上の座標 (set_size で変更)
+BOARD_PX = 560 # 盤面領域の一辺 (main で画面に合わせて決定)
 MARGIN = 40
 TOP = 90
-W = MARGIN * 2 + CELL * N
-H = TOP + CELL * N + MARGIN
+W = MARGIN * 2 + BOARD_PX
+H = TOP + BOARD_PX + MARGIN
 EMPTY, BLACK, WHITE = 0, 1, 2
 DIRS = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
 
@@ -36,11 +40,21 @@ BTN = (60, 90, 160)
 BTN_HOVER = (85, 120, 200)
 
 
+def set_size(n):
+    """盤面のマス数を n にし、マスの大きさと盤面の位置を決める。"""
+    global N, CELL, BX, BY
+    N = n
+    CELL = BOARD_PX // N
+    BX = (W - CELL * N) // 2
+    BY = TOP + (BOARD_PX - CELL * N) // 2
+
+
 # ---------------- ゲームロジック ----------------
 def new_board():
     b = [[EMPTY] * N for _ in range(N)]
-    b[3][3] = b[4][4] = WHITE
-    b[3][4] = b[4][3] = BLACK
+    h = N // 2
+    b[h - 1][h - 1] = b[h][h] = WHITE
+    b[h - 1][h] = b[h][h - 1] = BLACK
     return b
 
 
@@ -155,7 +169,16 @@ def pick_font(size):
 
 
 def main():
+    global BOARD_PX, W, H
     pygame.init()
+    # 盤面領域は画面に収まる範囲で大きく取る (64x64 でもマスが見えるように)
+    info = pygame.display.Info()
+    if info.current_w > 0 and info.current_h > 0:
+        avail = min(info.current_w - MARGIN * 2, info.current_h - TOP - MARGIN - 100)
+        BOARD_PX = max(560, min(avail, 1024))
+    W = MARGIN * 2 + BOARD_PX
+    H = TOP + BOARD_PX + MARGIN
+    set_size(N)
     screen = pygame.display.set_mode((W, H))
     pygame.display.set_caption("Othello  (TCP %d)" % PORT)
     font, ja = pick_font(26)
@@ -166,6 +189,10 @@ def main():
         return j if ja else e
 
     host_text = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+    size_text = str(N)
+    size_err = ""
+    entry_size = pygame.Rect(W // 2 - 80, 230, 160, 50)
+    btn_ok = pygame.Rect(W // 2 - 80, 310, 160, 56)
     btn_server = pygame.Rect(W // 2 - 160, 200, 320, 70)
     btn_client = pygame.Rect(W // 2 - 160, 300, 320, 70)
     entry = pygame.Rect(W // 2 - 160, 420, 320, 40)
@@ -179,20 +206,52 @@ def main():
         title_img = pygame.transform.smoothscale(img, (int(img.get_width() * k), int(img.get_height() * k)))
     except (pygame.error, FileNotFoundError):
         pass
-    state = "title" if title_img else "menu"   # title / menu / waiting / playing / over / closed
+    state = "title" if title_img else "menu"   # title / size / menu / waiting / playing / over / closed
     me = EMPTY
     board = new_board()
     turn = BLACK
     msg = ""
+    hints = []
+    board_surf = None
 
-    def draw_text(s, f, color, center=None, topleft=None):
+    def draw_text(s, f, color, center=None, topleft=None, topright=None):
         img = f.render(s, True, color)
         r = img.get_rect()
         if center:
             r.center = center
         if topleft:
             r.topleft = topleft
+        if topright:
+            r.topright = topright
         screen.blit(img, r)
+
+    def refresh():
+        """合法手と盤面画像を作り直す (盤面・手番・状態が変わったときに呼ぶ)。"""
+        nonlocal hints, board_surf
+        hints = valid_moves(board, me) if state == "playing" and turn == me else []
+        s = pygame.Surface((CELL * N + 1, CELL * N + 1))
+        s.fill(GREEN)
+        lw = 2 if CELL >= 24 else 1
+        for i in range(N + 1):
+            pygame.draw.line(s, DARK, (i * CELL, 0), (i * CELL, CELL * N), lw)
+            pygame.draw.line(s, DARK, (0, i * CELL), (CELL * N, i * CELL), lw)
+        r = max(1, CELL // 2 - max(1, CELL // 12))
+        for y in range(N):
+            for x in range(N):
+                v = board[y][x]
+                if v:
+                    col = BLACK_C if v == BLACK else WHITE_C
+                    if CELL >= 8:
+                        pygame.draw.circle(s, col, (x * CELL + CELL // 2, y * CELL + CELL // 2), r)
+                    else:
+                        pygame.draw.rect(s, col, (x * CELL + 1, y * CELL + 1, CELL - 1, CELL - 1))
+        hr = max(1, min(6, CELL // 10))
+        for x, y in hints:
+            if CELL >= 8:
+                pygame.draw.circle(s, HINT, (x * CELL + CELL // 2, y * CELL + CELL // 2), hr)
+            else:
+                pygame.draw.rect(s, HINT, (x * CELL + 1, y * CELL + 1, CELL - 1, CELL - 1))
+        board_surf = s
 
     def advance():
         """手番交代。相手に手がなければ自動パス、両者なければ終局。"""
@@ -212,6 +271,28 @@ def main():
             board[fy][fx] = p
         board[y][x] = p
         advance()
+        refresh()
+
+    def start_game(n):
+        nonlocal board, turn, msg, state
+        set_size(n)
+        board, turn, msg, state = new_board(), BLACK, "", "playing"
+        refresh()
+
+    def confirm_size():
+        nonlocal state, size_err
+        try:
+            n = int(size_text)
+        except ValueError:
+            n = 0
+        if N_MIN <= n <= N_MAX:
+            set_size(n)
+            size_err = ""
+            state = "waiting"
+            net.host()
+        else:
+            size_err = T("%d〜%d の整数を入力してください" % (N_MIN, N_MAX),
+                         "Enter an integer from %d to %d" % (N_MIN, N_MAX))
 
     running = True
     while running:
@@ -222,6 +303,16 @@ def main():
             elif state == "title":
                 if ev.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
                     state = "menu"
+            elif state == "size":
+                if ev.type == pygame.KEYDOWN:
+                    if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                        confirm_size()
+                    elif ev.key == pygame.K_BACKSPACE:
+                        size_text = size_text[:-1]
+                    elif ev.unicode and ev.unicode.isdigit() and len(size_text) < len(str(N_MAX)):
+                        size_text += ev.unicode
+                elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and btn_ok.collidepoint(ev.pos):
+                    confirm_size()
             elif state == "menu":
                 if ev.type == pygame.KEYDOWN:
                     if ev.key == pygame.K_BACKSPACE:
@@ -230,18 +321,18 @@ def main():
                         host_text += ev.unicode
                 elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
                     if btn_server.collidepoint(ev.pos):
-                        me, state = BLACK, "waiting"
-                        net.host()
+                        # サーバだけが盤面サイズを入力する
+                        me, state = BLACK, "size"
                     elif btn_client.collidepoint(ev.pos):
                         me, state = WHITE, "waiting"
                         net.connect(host_text.strip() or "127.0.0.1")
             elif state == "playing" and ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
-                x = (ev.pos[0] - MARGIN) // CELL
-                y = (ev.pos[1] - TOP) // CELL
-                if (turn == me and 0 <= x < N and 0 <= y < N and ev.pos[0] >= MARGIN
-                        and ev.pos[1] >= TOP and flips(board, x, y, me)):
-                    place(x, y, me)
-                    net.send("MOVE %d %d" % (x, y))
+                if ev.pos[0] >= BX and ev.pos[1] >= BY:
+                    x = (ev.pos[0] - BX) // CELL
+                    y = (ev.pos[1] - BY) // CELL
+                    if turn == me and 0 <= x < N and 0 <= y < N and flips(board, x, y, me):
+                        place(x, y, me)
+                        net.send("MOVE %d %d" % (x, y))
             elif state in ("over", "closed") and ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
                 running = False
 
@@ -252,15 +343,31 @@ def main():
             except queue.Empty:
                 break
             if kind == "CONNECTED":
-                state = "playing"
-                board, turn, msg = new_board(), BLACK, ""
+                if me == BLACK:
+                    # サーバの盤面サイズをクライアントへ通知してから開始
+                    net.send("SIZE %d" % N)
+                    start_game(N)
+                # クライアントは SIZE を受け取ってから開始
+            elif kind == "SIZE" and me == WHITE and state == "waiting":
+                try:
+                    n = int(arg)
+                except ValueError:
+                    n = 0
+                if N_MIN <= n <= N_MAX:
+                    start_game(n)
+                else:
+                    state = "closed"
+                    msg = T("不正な盤面サイズ: ", "Invalid board size: ") + arg
+                    net.close()
             elif kind == "ERROR":
                 state = "closed"
                 msg = T("接続エラー: ", "Connection error: ") + arg
+                refresh()
             elif kind == "CLOSED":
                 if state != "over":
                     state = "closed"
                     msg = T("相手との接続が切れました", "Disconnected from opponent")
+                    refresh()
             elif kind == "MOVE" and state == "playing":
                 try:
                     x, y = map(int, arg.split())
@@ -273,6 +380,17 @@ def main():
         screen.fill(BG)
         if state == "title":
             screen.blit(title_img, title_img.get_rect(center=(W // 2, H // 2)))
+        elif state == "size":
+            draw_text(T("ネットワーク対戦オセロ", "Network Othello"), big, WHITE_C, center=(W // 2, 100))
+            draw_text(T("盤面のマス数 n を入力 (%d〜%d)" % (N_MIN, N_MAX),
+                        "Board size n (%d-%d)" % (N_MIN, N_MAX)),
+                      font, (200, 200, 200), center=(W // 2, 190))
+            pygame.draw.rect(screen, (245, 245, 245), entry_size, border_radius=6)
+            draw_text(size_text + "|", big, BLACK_C, center=entry_size.center)
+            pygame.draw.rect(screen, BTN_HOVER if btn_ok.collidepoint(mouse) else BTN, btn_ok, border_radius=10)
+            draw_text("OK", font, WHITE_C, center=btn_ok.center)
+            if size_err:
+                draw_text(size_err, font, (255, 160, 160), center=(W // 2, 460))
         elif state == "menu":
             draw_text(T("ネットワーク対戦オセロ", "Network Othello"), big, WHITE_C, center=(W // 2, 100))
             draw_text("TCP port %d" % PORT, font, (180, 180, 180), center=(W // 2, 150))
@@ -291,25 +409,15 @@ def main():
             else:
                 s = T("サーバに接続中…", "Connecting to server...")
             draw_text(s, font, WHITE_C, center=(W // 2, H // 2))
+        elif board_surf is None:
+            draw_text(msg, font, HINT, center=(W // 2, H // 2))
         else:
-            pygame.draw.rect(screen, GREEN, (MARGIN, TOP, CELL * N, CELL * N))
-            for i in range(N + 1):
-                pygame.draw.line(screen, DARK, (MARGIN + i * CELL, TOP), (MARGIN + i * CELL, TOP + CELL * N), 2)
-                pygame.draw.line(screen, DARK, (MARGIN, TOP + i * CELL), (MARGIN + CELL * N, TOP + i * CELL), 2)
-            for y in range(N):
-                for x in range(N):
-                    c = (MARGIN + x * CELL + CELL // 2, TOP + y * CELL + CELL // 2)
-                    if board[y][x]:
-                        pygame.draw.circle(screen, BLACK_C if board[y][x] == BLACK else WHITE_C, c, CELL // 2 - 6)
-            if state == "playing" and turn == me:
-                for x, y in valid_moves(board, me):
-                    pygame.draw.circle(screen, HINT, (MARGIN + x * CELL + CELL // 2,
-                                                       TOP + y * CELL + CELL // 2), 6)
+            screen.blit(board_surf, (BX, BY))
             cnt = count(board)
             mine = T("あなたは", "You are ") + (T("黒", "Black") if me == BLACK else T("白", "White"))
-            draw_text(mine, font, WHITE_C, topleft=(MARGIN, 15))
+            draw_text(mine + "  (%dx%d)" % (N, N), font, WHITE_C, topleft=(MARGIN, 15))
             draw_text("%s %d  -  %s %d" % (T("黒", "B"), cnt[BLACK], T("白", "W"), cnt[WHITE]),
-                      font, WHITE_C, topleft=(W - MARGIN - 190, 15))
+                      font, WHITE_C, topright=(W - MARGIN, 15))
             if state == "playing":
                 s = T("あなたの番です", "Your turn") if turn == me else T("相手の番です", "Opponent's turn")
             elif state == "over":
